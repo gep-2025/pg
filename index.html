@@ -1,0 +1,378 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<title>Palighat Hatchling Viewer</title>
+
+<!-- Leaflet CSS -->
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
+
+<style>
+  html, body { height: 100%; margin: 0; font-family: system-ui, sans-serif; }
+  #app { display: flex; height: 100%; width: 100%; }
+  #sidebar {
+    width: 280px; padding: 10px; background: #fafafa;
+    border-right: 1px solid #ccc; display: flex; flex-direction: column; gap: 10px;
+  }
+  #map { flex: 1; }
+  h1 { font-size: 16px; margin: 0; }
+  .section-title { font-weight: 600; font-size: 13px; text-transform: uppercase; margin: 4px 0; color: #444; }
+  #id-list {
+    border: 1px solid #ddd; background: #fff; padding: 4px;
+    border-radius: 4px; overflow-y: auto; max-height: 160px;
+  }
+  .id-row { display: flex; align-items: center; padding: 2px 4px; cursor: pointer; }
+  .id-row:hover { background: #f0f0f0; }
+  .color-dot { width: 10px; height: 10px; border-radius: 50%; border: 1px solid #555; margin-right: 6px; }
+  #buttons-row { display: flex; gap: 6px; margin-top: 4px; }
+  button { font-size: 12px; padding: 4px 8px; border: 1px solid #888; background: #fff; border-radius: 4px; cursor: pointer; }
+  button:hover { background: #eee; }
+  #info-box {
+    border: 1px solid #ddd; border-radius: 4px; padding: 6px; background: #fff;
+    font-size: 13px; line-height: 1.4;
+  }
+  .hatchling-div-icon { background: transparent; border: none; }
+  .hatchling-marker-wrapper { position: relative; width: 40px; height: 50px; }
+  .hatchling-marker-wrapper img { width: 40px; height: 40px; position: absolute; bottom: 0; left: 0; }
+  .hatchling-marker-label {
+    position: absolute; top: 0; left: 50%; transform: translate(-50%, -60%);
+    background: rgba(0,0,0,0.7); color: #fff; padding: 2px 4px; border-radius: 3px; font-size: 10px;
+  }
+</style>
+</head>
+<body>
+<div id="app">
+  <div id="sidebar">
+    <h1>Palighat Hatchling Viewer</h1>
+
+    <div>
+      <div class="section-title">Hatchlings</div>
+      <div id="id-list"></div>
+      <div id="buttons-row">
+        <button id="select-all">Select all</button>
+        <button id="clear-all">Clear all</button>
+      </div>
+      <div id="play-controls" style="margin-top:6px;">
+        <button id="play-btn">Play selected</button>
+        <button id="stop-btn">Stop</button>
+      </div>
+    </div>
+
+    <div>
+      <div class="section-title">Distance & Speed</div>
+      <div id="info-box">
+        Distance: <span id="distance">0 km</span><br/>
+        Avg speed: <span id="speed">0 km/day</span><br/>
+        Duration: <span id="duration">0 days</span><br/>
+        Fixes used: <span id="fix-count">0</span>
+      </div>
+    </div>
+
+    <div>
+      <div class="section-title">Status</div>
+      <div id="status">Loading live data from Google Sheets...</div>
+    </div>
+  </div>
+
+  <div id="map"></div>
+</div>
+
+<!-- Leaflet JS -->
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<!-- PapaParse -->
+<script src="https://unpkg.com/papaparse@5.4.1/papaparse.min.js"></script>
+
+<script>
+const SHEET_URL = "https://docs.google.com/spreadsheets/d/e/2PACX-1vQ-f3J0wQZSIcBmpp4JO_0wut9JogW7KZYfJj5PON0c1TXE73xjvypZ1w6mWvvNzjFTaShiR6oYtzdt/pub?output=csv";
+const COLORS = ["#e41a1c","#377eb8","#4daf4a","#984ea3","#ff7f00","#ffff33","#a65628","#f781bf","#999999","#1b9e77"];
+
+// DOM references
+const distanceEl = document.getElementById("distance");
+const speedEl = document.getElementById("speed");
+const durationEl = document.getElementById("duration");
+const fixCountEl = document.getElementById("fix-count");
+const statusEl = document.getElementById("status");
+
+const selectAllBtn = document.getElementById("select-all");
+const clearAllBtn = document.getElementById("clear-all");
+const playBtn = document.getElementById("play-btn");
+const stopBtn = document.getElementById("stop-btn");
+
+// Leaflet map with Google hybrid (satellite + labels)
+const map = L.map("map", { center:[25.84,76.56], zoom:12 });
+
+L.tileLayer(
+  "https://{s}.google.com/vt/lyrs=y&x={x}&y={y}&z={z}",
+  {
+    maxZoom: 20,
+    subdomains: ["mt0","mt1","mt2","mt3"]
+  }
+).addTo(map);
+
+let tracks = {}, idOrder = [], currentId = null, anim = {};
+
+function parseTime(s){
+  if(!s) return null;
+  // expects "DD-MM-YYYY HH:MM"
+  const parts = s.split(" ");
+  if(parts.length < 2) return null;
+  const [d,m,y] = parts[0].split(/[-/]/);
+  const [hh,mm] = parts[1].split(":");
+  if(!d || !m || !y || !hh || !mm) return null;
+  return new Date(+y, +m-1, +d, +hh, +mm);
+}
+
+function dist(a,b,c,d){
+  const R=6371e3,toR=e=>e*Math.PI/180;
+  const dx=toR(c-a), dy=toR(d-b);
+  const A=Math.sin(dx/2)**2+Math.cos(toR(a))*Math.cos(toR(c))*Math.sin(dy/2)**2;
+  return 2*R*Math.atan2(Math.sqrt(A),Math.sqrt(1-A));
+}
+
+function formatNumber(n,d=2){return isFinite(n)?n.toFixed(d):"0";}
+
+function hatchIcon(id){
+  return L.divIcon({
+    className:"hatchling-div-icon",
+    html:`<div class="hatchling-marker-wrapper">
+            <div class="hatchling-marker-label">${id}</div>
+            <img src="hatchling.png" />
+          </div>`,
+    iconSize:[40,50],
+    iconAnchor:[20,30]
+  });
+}
+
+function updateInfo(dkm,spd,days,c){
+  distanceEl.textContent = formatNumber(dkm,3) + " km";
+  speedEl.textContent = formatNumber(spd,3) + " km/day";
+  durationEl.textContent = formatNumber(days,2) + " days";
+  fixCountEl.textContent = c;
+}
+
+function buildUI(){
+  const box=document.getElementById("id-list");
+  box.innerHTML="";
+  idOrder.forEach(id=>{
+    const t=tracks[id];
+    const r=document.createElement("div");
+    r.className="id-row";
+
+    const c=document.createElement("input");
+    c.type="checkbox";c.checked=true;
+
+    const d=document.createElement("div");
+    d.className="color-dot";d.style.background=t.color;
+
+    const l=document.createElement("span");
+    l.textContent="ID "+id;
+
+    r.append(c,d,l);box.append(r);
+
+    c.onchange=()=>toggle(id,c.checked);
+    r.onclick=e=>{
+      if(e.target!==c){
+        c.checked=!c.checked;
+        toggle(id,c.checked);
+        currentId=id; // last clicked ID becomes current
+      }
+    };
+    t.cb=c;
+    toggle(id,true);
+  });
+  currentId=idOrder[0];
+}
+
+function toggle(id,v){
+  const t=tracks[id];if(!t)return;
+  if(v){
+    t.poly.addTo(map);
+    t.mks.forEach(m=>m.addTo(map));
+  } else {
+    map.removeLayer(t.poly);
+    t.mks.forEach(m=>map.removeLayer(m));
+  }
+}
+
+function stopAnimation(){
+  if(anim.timer){ clearInterval(anim.timer); anim.timer=null; }
+  if(anim.mk){ map.removeLayer(anim.mk); anim.mk=null; }
+}
+
+function animate(id){
+  stopAnimation();
+  const t=tracks[id];
+  if(!t || !t.f.length) return;
+
+  // show only this ID's geometry
+  idOrder.forEach(x=>{
+    toggle(x, x===id);
+    if(tracks[x].cb) tracks[x].cb.checked = (x===id);
+  });
+
+  const n=t.f.length;
+  const total=t.dsum;
+  const dur=t.dur;
+
+  // handle single-fix or zero-distance tracks gracefully
+  if(n === 1 || total <= 0){
+    anim.id=id;
+    anim.mk=L.marker(t.f[0].latlng,{icon:hatchIcon(id)}).addTo(map);
+    map.setView(t.f[0].latlng, 16);
+    updateInfo(0, 0, 0, n);
+    return;
+  }
+
+  anim.id=id;anim.p=0;
+  anim.mk=L.marker(t.f[0].latlng,{icon:hatchIcon(id)}).addTo(map);
+
+  const spd = dur>0 ? (total/1000)/(dur/86400000) : 0;
+
+  anim.timer=setInterval(()=>{
+    anim.p+=0.004;
+    if(anim.p>1){
+      stopAnimation();
+      return;
+    }
+    const td=anim.p*total;
+    let i=1;
+    while(i<n && t.cum[i]<td) i++;
+    const f1=t.f[i-1],f2=t.f[i] || t.f[i-1];
+    const segLen = (t.cum[i]-t.cum[i-1]) || 1;
+    const a=(td-t.cum[i-1])/segLen;
+    const lat=f1.lat+(f2.lat-f1.lat)*a;
+    const lon=f1.lon+(f2.lon-f1.lon)*a;
+    anim.mk.setLatLng([lat,lon]);
+    updateInfo(td/1000,spd,dur/86400000,n);
+  },30);
+}
+
+function loadData(){
+  fetch(SHEET_URL)
+    .then(r=>r.text())
+    .then(txt=>{
+      Papa.parse(txt,{
+        header:true,
+        complete:res=>{
+          const rows=res.data;
+          tracks={};idOrder=[];
+          rows.forEach(R=>{
+            const id=R["Animal ID"];
+            if(!id) return;
+
+            const ts=parseTime(R.Timestamp);
+            if(!ts) return;
+
+            const lat=parseFloat(R.Latitude);
+            const lon=parseFloat(R.Longitude);
+            if(!isFinite(lat)||!isFinite(lon)) return;
+
+            if(!tracks[id]){
+              const c=COLORS[idOrder.length%COLORS.length];
+              tracks[id]={
+                id,color:c,f:[],mks:[],poly:null,
+                steps:[],cum:[0],dsum:0,dur:0
+              };
+              idOrder.push(id);
+            }
+
+            tracks[id].f.push({
+              id,
+              ts,
+              lat,
+              lon,
+              latlng:[lat,lon],
+              place:R.Place || "",
+              activity:R.Activity || "",
+              signal:R["Signal Strength"] || R["Signal Stength"] || "",
+              remarks:R.Remarks || ""
+            });
+          });
+
+          idOrder.forEach(id=>{
+            const t=tracks[id];
+            t.f.sort((a,b)=>a.ts-b.ts);
+            for(let i=1;i<t.f.length;i++){
+              const d=dist(t.f[i-1].lat,t.f[i-1].lon,t.f[i].lat,t.f[i].lon);
+              t.steps.push(d);
+              t.cum.push(t.cum[i-1]+d);
+            }
+            t.dsum=t.steps.reduce((a,b)=>a+b,0);
+            t.dur = t.f.length>1 ? (t.f[t.f.length-1].ts - t.f[0].ts) : 0;
+
+            t.poly=L.polyline(t.f.map(f=>f.latlng),{color:t.color,weight:3});
+            t.f.forEach((f,i)=>{
+              const dprev=i>0?formatNumber(t.steps[i-1],1)+" m":"-";
+              const m=L.circleMarker(f.latlng,{radius:4,color:t.color,fillOpacity:0.9});
+              m.bindPopup(
+                `<b>ID:</b> ${f.id}<br>
+                 <b>Time:</b> ${f.ts.toLocaleString()}<br>
+                 <b>Place:</b> ${f.place}<br>
+                 <b>Activity:</b> ${f.activity}<br>
+                 <b>Signal:</b> ${f.signal}<br>
+                 <b>Remarks:</b> ${f.remarks}<br>
+                 <b>Distance from previous:</b> ${dprev}`
+              );
+              t.mks.push(m);
+            });
+          });
+
+          if(idOrder.length){
+            buildUI();
+            const allPolys = Object.values(tracks).map(t=>t.poly);
+            const group = L.featureGroup(allPolys);
+            map.fitBounds(group.getBounds(), {padding:[20,20]});
+            statusEl.textContent = "Loaded " + idOrder.length + " IDs from Google Sheets.";
+          } else {
+            statusEl.textContent = "No valid rows found in Google Sheet.";
+          }
+        }
+      });
+    })
+    .catch(err=>{
+      console.error(err);
+      statusEl.textContent = "Error loading data from Google Sheets.";
+    });
+}
+
+// Button behaviour
+
+playBtn.onclick = ()=>{
+  // find all selected IDs
+  const selected = idOrder.filter(id => tracks[id].cb && tracks[id].cb.checked);
+  if(!selected.length) return;
+
+  // choose ID to play: currentId if it's selected, otherwise last selected
+  let idToPlay;
+  if(currentId && selected.includes(currentId)){
+    idToPlay = currentId;
+  } else {
+    idToPlay = selected[selected.length - 1];
+    currentId = idToPlay;
+  }
+  animate(idToPlay);
+};
+
+stopBtn.onclick = ()=>stopAnimation();
+
+selectAllBtn.onclick = ()=>{
+  idOrder.forEach(i=>{
+    tracks[i].cb.checked=true;
+    toggle(i,true);
+  });
+  // keep currentId as is
+};
+
+clearAllBtn.onclick = ()=>{
+  idOrder.forEach(i=>{
+    tracks[i].cb.checked=false;
+    toggle(i,false);
+  });
+  // don't change currentId, just nothing will play until reselected
+};
+
+// Load on start
+window.onload = loadData;
+</script>
+</body>
+</html>
